@@ -10,6 +10,7 @@ from datetime import datetime
 from common import DB, Reject, group_token, j, jl, new_id, occupied, serve
 from safety import (coordinator_lock, is_trip_locked, locked_event_ids,
                      required_stations)
+from charging import ChargingService, slot_of, slot_ts
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -91,6 +92,7 @@ class Coordinator:
         self.db.init(SCHEMA)
         if not self.db.one("SELECT v FROM meta WHERE k='version'"):
             self.db.x("INSERT INTO meta(k,v) VALUES('version','0')")
+        self.charging = ChargingService(self.db)
 
     # ---------- 录入 ----------
     def add_trips(self, b):
@@ -583,9 +585,20 @@ class Coordinator:
         receipt_merge = self.merge_receipts(station, receipts, now)
         ack_result = self.ack_events(station, acks or [], now) if acks else {"acks": []}
         accepted, duplicates, rejected = [], [], []
+        managed = {t["id"] for t in self.db.q("SELECT id FROM ev_trips")}
         for f in sorted(incoming, key=lambda x: x["ts"]):
             if self.db.one("SELECT id FROM facts WHERE id=?", (f["id"],)):
                 duplicates.append(f["id"])  # 断网重试：判重，不产生第二次乘车
+                continue
+            if (f.get("kind") in ("vehicle_departure", "vehicle_arrival")
+                    and f.get("trip_id") in managed):
+                # 纳管班次只能经协调台充电回执登记实际发车/返场
+                rejected.append({"id": f["id"],
+                                 "reason": "纳管班次 %s 的实际%s只能经协调台 "
+                                           "/api/charging/depart|return 登记"
+                                           % (f["trip_id"],
+                                              "发车" if f["kind"] == "vehicle_departure"
+                                              else "返场")})
                 continue
             if f["kind"] == "boarding":
                 covers = set(jl(f["covers"]))
@@ -637,6 +650,50 @@ class Coordinator:
         s.update(self.event_matrix())
         return s
 
+    # ---------- 电动接驳车充电 ----------
+    def _insert_vehicle_fact(self, kind):
+        """生成与现有接驳流程共用的车辆事实（同一条发车事实）。"""
+        def insert(c, trip, slot, ts):
+            fid = new_id("f")
+            c.execute("INSERT INTO facts(%s) VALUES(%s)" % (
+                ",".join(FACT_COLS), ",".join("?" * len(FACT_COLS))),
+                (fid, kind, None, trip["id"], trip["vehicle"], None,
+                 j([]), None, j([]), None, ts))
+            return fid
+        return insert
+
+    def ev_register_vehicles(self, b):
+        return self.charging.register_vehicles(b)
+
+    def ev_register_spots(self, b):
+        return self.charging.register_spots(b)
+
+    def ev_register_trips(self, b):
+        return self.charging.register_trips(b, trips_table=True)
+
+    def ev_reservation(self, b):
+        return self.charging.add_reservation(b)
+
+    def ev_publish(self, b):
+        return self.charging.publish(b)
+
+    def ev_plug(self, b):
+        return self.charging.plug(b)
+
+    def ev_unplug(self, b):
+        return self.charging.unplug(b)
+
+    def ev_depart(self, b):
+        return self.charging.depart(
+            b, insert_fact=self._insert_vehicle_fact("vehicle_departure"))
+
+    def ev_return(self, b):
+        return self.charging.vehicle_return(
+            b, insert_fact=self._insert_vehicle_fact("vehicle_arrival"))
+
+    def ev_board(self, b):
+        return self.charging.board(b.get("now") or wall_now())
+
 
 def make_coordinator(port, dbpath):
     coord = Coordinator(dbpath)
@@ -659,5 +716,17 @@ def make_coordinator(port, dbpath):
         ("GET", "/api/events"): lambda b: coord.event_matrix(),
         ("GET", "/api/safety"): lambda b: coord.event_matrix(),
         ("GET", "/api/state"): lambda b: coord.state(),
+        # 电动接驳车充电协调
+        ("POST", "/api/charging/vehicles"): coord.ev_register_vehicles,
+        ("POST", "/api/charging/spots"): coord.ev_register_spots,
+        ("POST", "/api/charging/trips"): coord.ev_register_trips,
+        ("POST", "/api/charging/reservations"): coord.ev_reservation,
+        ("POST", "/api/charging/publish"): coord.ev_publish,
+        ("POST", "/api/charging/plug"): coord.ev_plug,
+        ("POST", "/api/charging/unplug"): coord.ev_unplug,
+        ("POST", "/api/charging/depart"): coord.ev_depart,
+        ("POST", "/api/charging/return"): coord.ev_return,
+        ("GET", "/api/charging/state"): coord.ev_board,
+        ("POST", "/api/charging/state"): coord.ev_board,
     })
     return coord, srv
