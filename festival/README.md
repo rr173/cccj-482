@@ -10,12 +10,17 @@ python3 run_demo.py            # 原有团签接力场景（37 项断言）
 python3 run_safety_demo.py     # 安全事件封控与恢复场景（77 项断言，推荐先看）
 python3 run_charging_demo.py   # 电动车充电协调场景（两车争用唯一充电位，可重复跑）
 python3 test_charging_rules.py # 充电 HTTP 边界规则测试
+python3 run_settlement_demo.py # 票款结算场景（补传早班回执→两家承运方应收重分配→付款入账，可重复跑）
+python3 test_settlement_rules.py # 票款结算 HTTP 边界/并发/重启规则测试（86 项断言）
 ```
 
 两个脚本都在本地拉起协调台（8900）与站台（`run_demo` 用 S1/S2/S3=8901–8903；
 `run_safety_demo` 用 S1–S4=8901–8904），数据库分别落在 `demo_data/`、`safety_data/`，
 每次运行重建；断言失败以非零码退出，可重复跑。充电演示用独立协调台（8910），
-库落在 `charging_data/`，每次运行重建。
+库落在 `charging_data/`，每次运行重建。票款结算演示用独立协调台（8912），
+库落在 `settlement_data/`，每次运行重建；规则测试用临时库与 8922–8927 端口。
+所有新路由同样挂载在 `make_coordinator` 上，因此 8900/8910 等任何协调台实例
+都自带 `/api/settlement/*`。
 
 ## 文件
 
@@ -24,12 +29,15 @@ python3 test_charging_rules.py # 充电 HTTP 边界规则测试
 | `common.py` | SQLite 封装、HTTP 服务/客户端、HMAC 签名、占座模型 |
 | `safety.py` | 安全封控纯规则：作用域匹配、重叠并集、清除确认门、必要站台 |
 | `charging.py` | 充电协调纯规则与服务：时隙/电量模型、回溯求解、外部预约、现场回执、幂等与重建 |
-| `coordinator.py` | 协调台：收团、逐段承诺、合并事实、发放名额、事件登记/发布/更新/清除、封控影响分析、充电 HTTP 路由 |
+| `settlement.py` | 票款结算纯规则与服务：承运方/固定票价/日封顶、封顶额度排序分配、累计结算单快照、票务冲销重算、付款单与实付回执、请求标识幂等 |
+| `coordinator.py` | 协调台：收团、逐段承诺、合并事实、发放名额、事件登记/发布/更新/清除、封控影响分析、充电 HTTP 路由、票款结算 HTTP 路由 |
 | `station.py` | 站台：凭获领名额独立登记到达/上车/下车，断网排队、本地事件与回执、恢复幂等合并 |
 | `run_demo.py` | 原有接力演示（失联重启、退团、实际下车释放座位、重放防护） |
 | `run_safety_demo.py` | 安全封控/恢复 HTTP 场景（见下） |
 | `run_charging_demo.py` | 充电协调 HTTP 场景（两车争用唯一充电位、实充不足、重规划、并发、重启） |
 | `test_charging_rules.py` | 充电 HTTP 边界规则测试（互斥、上限、非法登记、未知资源） |
+| `run_settlement_demo.py` | 票款结算 HTTP 场景（补传早班发车回执→两承运方应收重分配、冲销、并发开单、付款入账负余额、重启幂等） |
+| `test_settlement_rules.py` | 票款结算 HTTP 边界/并发/重启测试（封顶排序、冲销保留他人票款、相抵链、开单竞争、标识冲突） |
 
 ## 安全事件封控与恢复
 
@@ -225,6 +233,176 @@ python3 test_charging_rules.py # 充电 HTTP 边界规则测试
 8. 到预计释放时刻仍不拔枪 → `overdue_open` 且资源不释放；迟到不足的拔枪回执入账。
 9. 协调台重启：占用/电量/安排/回执完整恢复，旧 cid 重放仍判重。
 10. 纳管闸门：站台直推 TA 发车事实被拒；未纳管 T9 仍走 `/api/sync`。
+
+## 票款结算（`settlement.py` + 协调台 `/api/settlement/*`）
+
+艺术节按实乘向承运方结算票款。财务在现有协调台上登记承运方、给**已有班次**
+绑定固定票价、设置本届每人每日票款上限；结算引擎直接消费协调台 `facts` 表中
+“已接受的上车/发车事实”，不另建乘车台账。付款用人工回执模拟。
+`python3 run_settlement_demo.py`（端口 8912，库 `settlement_data/`，每次重建，
+断言失败非零退出）完整演示“断网补传早班发车回执 → 两家承运方应收重分配 →
+先前付款单最终入账”的故事；`python3 test_settlement_rules.py` 为 86 项
+边界/并发/重启规则断言。
+
+### 计费与封顶口径
+
+- 金额一律为**非负整数分**；承运方/票价绑定与日封顶登记后固定：同内容重复
+  登记判重，同键不同内容拒绝（票价、承运方、封顶额均不可改）。
+- 一条上车事实只有同时满足：① 其 `trip_id` 在 `st_bindings` 已绑定票价；
+  ② `facts` 中存在该班次的 `vehicle_departure` 实际发车事实——才计费。
+  迟到的发车回执补传后，相关乘车在下一期自动生效；未绑票价的班次不计费。
+- **一次上车按其登记班次（上车事实的 `trip_id`）计一趟**：一条上车事实覆盖
+  同车多站（`covers` 多段）也只按登记班次计一次；事实 `members` 中每名团员
+  各形成一个乘客趟次，票价取该登记班次的绑定价，实计票款归该趟承运方。
+- 乘客身份 = **团 ID（`group_id`）+ 团名单成员名**；按上车事实 `ts` 的本地
+  日期（`YYYY-MM-DD`）分别封顶。
+- 同一人同一天的有效乘车按 `(上车时间 `ts`, 上车事实 ID 字典序)` 排序，
+  依次使用日封顶额度：每趟实计 `charged = min(票价, 剩余额度)`，被封顶挤掉的
+  部分记 `capped`（不向任何承运方出账）。因此晚到的早班回执若上车时间更早，
+  会在排序中插到最前先占额度，把同人后续班次的实计挤低——承运方之间的应收
+  会重新分配，而该乘客当日实计总额可能不变（演示中 Lin 始终 1000 分）。
+
+### 结算单：累计快照 + 逐期相抵，原单不回写
+
+- `POST /api/settlement/statement`（必带 `req_id`）随时出一期。服务在单库
+  串行事务内从当前全部已生效上车/冲销事实**从零重算**各承运方截至本期的
+  累计应得 `cumulative`，与上一期（最近 seq 结算单）同承运方累计相抵，
+  得 `period_amount`（可正可负，即本期增加/扣减）。
+- 每期落三张表：`st_statements`（不可变主单，`seq` 单调、`req_id` 唯一、
+  快照当时的冲销 ID 列表）、`st_stmt_carriers`（每承运方
+  cumulative/previous/period）、`st_stmt_lines`（每条乘客趟次的依据：
+  团/成员/事实 ID/日期/上车时间/班次/承运方/票价/当日序/实计/封顶扣减）。
+  结算单只追加、不更新、不回写；`GET /api/settlement/statements` 列期，
+  `POST /api/settlement/statement/get {"id":...}` 取任意原单全量依据。
+- 迟到回执或冲销造成的差额只进入**之后**出的期；即使某乘客总票款没变，
+  承运方本期差额照样列示。
+- 并发安全：结算计算+落单在 `DB.run` 单事务内持有进程级 SQLite 锁，
+  与 `/api/sync` 事实写入、冲销、开单串行化。一条业务变动（一条发车/上车
+  事实、一条冲销）的全部下游差额（计费激活 + 封顶重分配 + 各承运方相抵）
+  在同一次重算中整体进入同一期；若结算先于该变动提交，则整体进入下一期，
+  不会出现半条变动的期。测试用 8 路并发（4 出账 + 2 冲销 + 同标识双发）
+  验证序号链、行汇总与相抵链逐期自洽。
+
+### 票务冲销
+
+- `POST /api/settlement/reversal`：`{req_id, fact_id, member, reason, now?}`，
+  凭原因冲销**某条上车事实中的一名乘客**。校验事实为 boarding、成员在该事实
+  名单内；同一 `(fact_id, member)` 只能冲销一次。
+- 冲销只追加 `st_reversals`（含原因与请求标识），**不删除/不改写原上车事实**，
+  同一事实中其他乘客的票款照常计算；引擎把该乘客趟次移出后，按剩余有效乘车
+  重新排序分配封顶（被释放的额度可能补回其后期乘车，使承运方累计反向调整）。
+- 冲销本身不立即改余额；其全部差额在下一期结算单的 `period_amount` 体现。
+
+### 付款单与承运方余额
+
+- `POST /api/settlement/payment`（必带 `req_id`）按承运方开指定金额付款单：
+  `amount` 必须为正整数分，且
+  `amount ≤ 余额 − 全部 pending 付款单金额`，其中
+  `余额 = 累计已出账（各期 period_amount 之和）− 累计实付（已结算单
+  result_amount 之和）`，`待确认 = status='pending' 开单金额之和`，
+  `可开 = 余额 − 待确认`。校验与占用在同一串行事务内完成，并发开单不会
+  重复动用同一笔余额（测试：余额 400 时两单各 400 并发恰好一方成功）。
+- `POST /api/settlement/payment/result`（必带 `req_id`）对已开付款单登记
+  **一次**最终人工实付结果：`actual_amount` 为 `[0, 开单金额]` 的非负整数；
+  登记后订单 `pending → settled`，实付计入累计实付。**不做余额闸门**：
+  即使之后结算扣减使承运方余额为负，先前已开付款单的现场结果仍可登记；
+  负余额（已付 > 累计已出账）保留在看板上，留待后续票款抵扣。
+- `GET /api/settlement/payments` 列全部付款单及各承运方四项金额。
+
+### 幂等、重启与查询
+
+- 出账、冲销、开单、付款结果四类写操作都以 `req_id` 为请求标识：
+  `st_idem` 保存请求体规范哈希与首次响应。同一 `req_id` 原样重送
+  （同内容哈希）只生效一次并返回首次结果（响应带 `duplicate:true`）；
+  同一 `req_id` 携带不同内容一律 HTTP 400 拒绝。所有状态在 SQLite，
+  协调台重启后标识与单据仍在，重放依旧判重（演示第 11 节与规则测试
+  场景三覆盖）。
+- `GET /api/settlement/overview`（别名 `GET /api/settlement/state`）一次返回：
+  当前封顶、各承运方 `billed/paid/pending/balance/available`、全部绑定
+  （含班次车辆/起终站）、各期结算单摘要、全部付款单、全部冲销、以及
+  **按当前事实重算的 live 乘车依据与累计**（出账前也可核对）。
+
+### HTTP 端点（协调台，演示用 8912；8900/8910 同样挂载）
+
+| 方法/路径 | 作用 | 关键字段 |
+|---|---|---|
+| `POST /api/settlement/carriers` | 登记承运方 | `carriers:[{id,name}]` |
+| `POST /api/settlement/bindings` | 给已有班次绑定承运方+固定票价（固定不可改） | `bindings:[{trip_id,carrier_id,price}]` |
+| `POST /api/settlement/cap` | 设置每人每日票款上限（固定） | `cap`（非负整数分） |
+| `POST /api/settlement/statement` | 出一期结算单（`req_id` 幂等） | `req_id,now?,note?` |
+| `POST /api/settlement/statement/get` | 查任意一期原单全量依据 | `id` |
+| `GET /api/settlement/statements` | 各期摘要（含每承运方相抵行） | — |
+| `POST /api/settlement/reversal` | 冲销某上车事实中的一名乘客（`req_id` 幂等） | `req_id,fact_id,member,reason,now?` |
+| `POST /api/settlement/payment` | 按承运方开付款单（`req_id` 幂等） | `req_id,carrier_id,amount,now?,note?` |
+| `POST /api/settlement/payment/result` | 登记付款单最终实付（`req_id` 幂等） | `req_id,payment_id,actual_amount,now?` |
+| `GET /api/settlement/payments` | 付款单列表 + 各承运方金额 | — |
+| `GET /api/settlement/overview` | 结算核对看板（四项金额/单据/冲销/live 依据） | — |
+
+业务拒绝统一 HTTP 400 + `{"error": 中文原因}`。
+
+### 本地 curl 使用片段（端口换成实际协调台）
+
+```bash
+# 0) 先有班次（既有 /api/trips）与团名单（/api/groups），上车/发车事实经
+#    站台 /api/sync 或协调台 /api/sync 合并（与 run_demo 同一事实通道）。
+curl -s localhost:8900/api/settlement/carriers -d \
+  '{"carriers":[{"id":"C-A","name":"北辰早运"},{"id":"C-B","name":"南岭接驳"}]}'
+curl -s localhost:8900/api/settlement/bindings -d '{"bindings":[
+  {"trip_id":"T-EARLY","carrier_id":"C-A","price":600},
+  {"trip_id":"T-LATE1","carrier_id":"C-B","price":400},
+  {"trip_id":"T-LATE2","carrier_id":"C-B","price":600}]}'
+curl -s localhost:8900/api/settlement/cap -d '{"cap":1000}'
+# 第一期（早班发车回执尚未补传）
+curl -s localhost:8900/api/settlement/statement -d \
+  '{"req_id":"bill-1","now":"2026-12-08T12:40:00","note":"首期"}'
+# 财务给 C-B 开 1500 分付款单
+curl -s localhost:8900/api/settlement/payment -d \
+  '{"req_id":"pay-cb-1","carrier_id":"C-B","amount":1500,"now":"2026-12-08T12:45:00"}'
+# 断网站台补传早班发车回执（走既有同步通道，单条发车事实）
+curl -s localhost:8900/api/sync -d '{"station":"S1","now":"2026-12-08T13:00:00",
+  "facts":[{"id":"d-te-01","kind":"vehicle_departure","group_id":null,
+  "trip_id":"T-EARLY","vehicle":"VE1","station":"S1","members":"[]","seg":null,
+  "covers":"[]","alloc_version":null,"ts":"2026-12-08T07:35:00"}]}'
+# 第二期：封顶重分配，C-A +1200、C-B -600（见演示输出）
+curl -s localhost:8900/api/settlement/statement -d \
+  '{"req_id":"bill-2","now":"2026-12-08T13:05:00"}'
+# 冲销 + 第三期；登记先前付款单的人工最终实付；核对看板
+curl -s localhost:8900/api/settlement/reversal -d \
+  '{"req_id":"rev-1","fact_id":"f-b-l2-zhou","member":"Zhou","reason":"未乘","now":"2026-12-08T13:20:00"}'
+curl -s localhost:8900/api/settlement/statement -d '{"req_id":"bill-3","now":"2026-12-08T13:25:00"}'
+curl -s localhost:8900/api/settlement/payment/result -d \
+  '{"req_id":"payres-cb-1","payment_id":"<付款单 id>","actual_amount":1500,"now":"2026-12-08T13:30:00"}'
+curl -s localhost:8900/api/settlement/overview | python3 -m json.tool
+```
+
+### `run_settlement_demo.py` 场景时间线（2026-12-08，单位分）
+
+封顶 1000/人/日；绑定 T-EARLY→C-A=600（07:25 上车 Lin+Chen，07:35 发车
+回执断网未补）、T-LATE1→C-B=400（Lin 09:05、Zhou 09:06）、
+T-LATE2→C-B=600（Lin 12:05、Zhou 12:06）。
+
+1. 第一期（12:40，早班无发车事实不计费）：Lin=400+600 封顶到 1000、
+   Zhou 同 → **C-B 累计 2000（本期 +2000），C-A=0**；4 条依据。
+2. 凭第一期给 C-B 开 1500 付款单（待确认 1500、可开 500）；600 超额单、
+   零金额单、未知承运方单均拒；开单标识重放判重、异内容拒。
+3. 补传 `d-te-01` 早班发车回执（重传判重）。
+4. 第二期：Lin 同日排序变为 早班600（C-A）→ 上午班400（额度余400）→
+   午班0（挤掉600）；Chen 早班 600；Zhou 仍 1000。
+   **C-A 累计 1200（本期 +1200）；C-B 累计 1400（本期 −600）**；
+   Lin 当日合计仍 1000——总票款不变，差额在两家承运方间重分配。
+5. 并发两单各 800 争 C-A 余额 1200：恰好一方成功（胜方占用 800，
+   另一方因可开仅 400 被拒）。
+6. 冲销 Zhou 午班那一名乘客（原因必填；重放/异内容/重复/越名单均拒），
+   第三期 **C-B 累计 800（本期 −600）**，冲销依据随单快照；第一期原单
+   仍为 C-B=2000、4 行依据，未回写。
+7. 给先前 C-B 的 1500 付款单登记人工实付 1500：此时 C-B 累计已出账 800，
+   结果登记无余额闸门仍成功 → **C-B 余额 800−1500=−700（负余额留待抵扣）**；
+   C-A 竞争单实付 800 后余额 400。
+8. 协调台重启：封顶/四金额/3 期单/2 付款单/1 冲销/幂等表完整恢复；
+   旧 `req_id` 重放返回原结果；重启后第四期零差额正常出账。
+9. 回归冒烟：`/api/state`、`/api/solve`、`/api/events`、
+   `/api/charging/state` 全部正常——团签接力、安全封控、充电流程与票款
+   结算共用同一协调台与 SQLite，互不影响。
 
 ## 简化与假设
 

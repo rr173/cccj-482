@@ -11,6 +11,7 @@ from common import DB, Reject, group_token, j, jl, new_id, occupied, serve
 from safety import (coordinator_lock, is_trip_locked, locked_event_ids,
                      required_stations)
 from charging import ChargingService, slot_of, slot_ts
+from settlement import SettlementService
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -93,6 +94,7 @@ class Coordinator:
         if not self.db.one("SELECT v FROM meta WHERE k='version'"):
             self.db.x("INSERT INTO meta(k,v) VALUES('version','0')")
         self.charging = ChargingService(self.db)
+        self.settlement = SettlementService(self.db)
 
     # ---------- 录入 ----------
     def add_trips(self, b):
@@ -728,5 +730,23 @@ def make_coordinator(port, dbpath):
         ("POST", "/api/charging/return"): coord.ev_return,
         ("GET", "/api/charging/state"): coord.ev_board,
         ("POST", "/api/charging/state"): coord.ev_board,
+        # 票款结算：承运方/票价/封顶、结算单、冲销、付款单与实付回执
+        ("POST", "/api/settlement/carriers"): coord.settlement.register_carriers,
+        ("POST", "/api/settlement/bindings"): coord.settlement.bind_trips,
+        ("POST", "/api/settlement/cap"): coord.settlement.set_cap,
+        ("POST", "/api/settlement/statement"): coord.settlement.issue_statement,
+        ("POST", "/api/settlement/statement/get"): coord.settlement.statement_detail,
+        ("GET", "/api/settlement/statements"):
+            lambda b: coord.settlement.list_statements(),
+        ("POST", "/api/settlement/reversal"): coord.settlement.reverse_passenger,
+        ("POST", "/api/settlement/payment"): coord.settlement.open_payment,
+        ("POST", "/api/settlement/payment/result"):
+            coord.settlement.register_payment_result,
+        ("GET", "/api/settlement/payments"):
+            lambda b: coord.settlement.list_payments(),
+        ("GET", "/api/settlement/overview"):
+            lambda b: coord.settlement.overview(b),
+        ("GET", "/api/settlement/state"):
+            lambda b: coord.settlement.overview(b),
     })
     return coord, srv
